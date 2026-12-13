@@ -14,6 +14,17 @@
 
 const ID = 'catalog-zh'
 const HEAD = 32
+// feed 被改写会让详情页正文变短（原文被截断的中文替掉），默认只做 DOM 层
+const PATCH_FETCH = false
+// 判据是「视觉上是否被 CSS 裁掉」，不是文本长度：卡片节点里存的是全文，靠
+// -webkit-line-clamp 只显示两行，长度跟详情页正文一样长，分不开。
+function looksClamped(el) {
+  try {
+    if (!el) return false
+    const n = getComputedStyle(el).webkitLineClamp
+    return !!n && n !== 'none' && n !== 'unset'
+  } catch (e) { return false }
+}
 const B64 = '__B64__'
 
 let MAP = null
@@ -73,6 +84,7 @@ function patchFetch() {
     } catch (e) { return res }
   }
   wrapped.__czPatched = true
+  origFetch = orig
   window.fetch = wrapped
 }
 
@@ -89,17 +101,22 @@ function scanText(root) {
     // 别碰聊天消息和输入框
     if (el.closest('[data-slot^="aui_"], input, textarea, [contenteditable="true"]')) { seen.add(n); continue }
     const hit = zhFor(n.nodeValue)
-    if (hit) { n.nodeValue = hit; domHits++ }
+    // 只替换视觉上被裁的节点：详情页正文没被裁 → 原样保留英文全文，零内容丢失
+    if (hit && (looksClamped(el) || looksClamped(el.parentElement))) { n.nodeValue = hit; domHits++ }
     seen.add(n)
   }
 }
 
+let observer = null
+let origFetch = null
+
 function startObserver() {
   let timer = null
-  new MutationObserver(() => {
+  observer = new MutationObserver(() => {
     if (timer) return
     timer = setTimeout(() => { timer = null; scanText(document.body) }, 250)
-  }).observe(document.body, { childList: true, subtree: true, characterData: true })
+  })
+  observer.observe(document.body, { childList: true, subtree: true, characterData: true })
   scanText(document.body)
 }
 
@@ -118,7 +135,7 @@ export default {
     console.error('CATALOG-ZH register() reached')
     const boot = () => {
       try {
-        patchFetch()
+        if (PATCH_FETCH) patchFetch()
         if (document.body) startObserver()
         probe('boot')
         setTimeout(() => probe('t3'), 3000)
@@ -129,7 +146,12 @@ export default {
     else document.addEventListener('DOMContentLoaded', boot, { once: true })
     loadDict().then(() => probe('dict'))
     if (typeof ctx?.onDispose === 'function') {
-      ctx.onDispose(() => { MAP = null })
+      // 热重载先 dispose 旧实例再注册新实例；不收尾就会让旧观察器抢同一批节点
+      ctx.onDispose(() => {
+        MAP = null
+        try { observer && observer.disconnect() } catch (e) {}
+        try { if (window.fetch && window.fetch.__czPatched && origFetch) window.fetch = origFetch } catch (e) {}
+      })
     }
   }
 }
